@@ -62,6 +62,7 @@ PlantUML ダイアグラム（` ```plantuml ` ブロック）を使う場合の�
 ### 方法 A: 同梱の `plantuml.jar` を使う
 
 リポジトリの `vendor/` ディレクトリに `plantuml.jar` が含まれている場合は、Java をインストールするだけで自動的に検出されます。
+`java` に PATH が通っていなくても、環境変数 `JAVA_HOME` が設定されていれば `%JAVA_HOME%\bin\java.exe`（macOS / Linux は `$JAVA_HOME/bin/java`）を使います。
 
 ```
 vendor/
@@ -173,8 +174,10 @@ source .venv/bin/activate
 
 ### PlantUML ダイアグラムが表示されない
 
-- Java がインストールされているか確認: `java -version`
+- プレビューのエラー表示に、試した候補ごとの失敗理由（実行ファイル / jar が見つからない、終了コードとエラー出力、タイムアウト）が出るので確認
+- Java がインストールされているか確認: `java -version`（PATH に無い場合は `JAVA_HOME` を設定）
 - `vendor/plantuml.jar` が存在するか確認
+- 原因を解消したら、手動モードでは「▶ Render」ボタンで再検出（自動モードではアプリを再起動するか、File > Settings で設定を保存し直す）
 - Homebrew でインストールした場合: `brew install plantuml` 後に再起動
 - File > Settings から JVM ヒープメモリ・図サイズ上限を調整
 

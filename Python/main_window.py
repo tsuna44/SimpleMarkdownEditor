@@ -3,6 +3,7 @@ Main window (MarkdownEditor) for Simple Markdown Editor.
 """
 
 import codecs
+import html as _html_mod
 import os
 import re
 import sys
@@ -10,6 +11,7 @@ import json
 import shutil
 import subprocess
 import tempfile
+import threading
 import time
 from pathlib import Path
 
@@ -153,6 +155,18 @@ _PUML_SIZE        = 32768
 _PUML_RENDER_MODE = "auto"   # "auto" | "manual"
 _PNG_DEFAULT_SCALE = 2       # 1 | 2 | 4 | 8
 
+# Seconds to wait for one PlantUML run: JVM start-up plus the first diagram,
+# then extra time for each further diagram rendered in the same batch.
+# Rendering runs off the GUI thread (see _PumlRenderer), so a long wait no
+# longer freezes the window.
+_PUML_STARTUP_TIMEOUT     = 20
+_PUML_PER_DIAGRAM_TIMEOUT = 10
+
+# Separator PlantUML writes after each diagram with -pipedelimitor, so that a
+# single JVM run can render every diagram of a document.
+_PUML_DELIM = "@@SME-PLANTUML-END@@"
+_PUML_ARGS  = ["-tsvg", "-pipe", "-charset", "UTF-8"]
+
 
 def _jvm_opts() -> list[str]:
     return [f"-Xmx{_JVM_MEM}", f"-DPLANTUML_LIMIT_SIZE={_PUML_SIZE}"]
@@ -160,23 +174,27 @@ def _jvm_opts() -> list[str]:
 
 def _apply_puml_settings(mem: str, size: int, render_mode: str = "auto", png_scale: int = 2):
     global _JVM_MEM, _PUML_SIZE, _PUML_RENDER_MODE, _PNG_DEFAULT_SCALE
-    global _PUML_CANDIDATES, _PUML_CMD, _PUML_CHECKED
+    global _PUML_CANDIDATES
     _JVM_MEM = mem
     _PUML_SIZE = size
     _PUML_RENDER_MODE = render_mode
     _PNG_DEFAULT_SCALE = png_scale
     _PUML_CANDIDATES = _make_puml_candidates()
-    _PUML_CMD = None
-    _PUML_CHECKED = False
+    _puml_reset_detection()
 
 
 def _make_puml_candidates() -> list[list[str]]:
     jar = str(_puml_jar_path())
     def j(java: str, jar_path: str) -> list[str]:
         return [java] + _jvm_opts() + ["-jar", jar_path]
-    return [
-        ["plantuml"],
-        ["plantuml.sh"],
+    candidates = [["plantuml"], ["plantuml.sh"]]
+    # JAVA_HOME is an explicit choice, so it goes before whatever "java" is on
+    # PATH (on macOS /usr/bin/java is a stub that exists even without a JDK).
+    java_home = os.environ.get("JAVA_HOME")
+    if java_home:
+        java_exe = "java.exe" if os.name == "nt" else "java"
+        candidates.append(j(str(Path(java_home) / "bin" / java_exe), jar))
+    candidates += [
         j("java", jar),
         j("/opt/homebrew/opt/openjdk/bin/java", jar),
         j("/usr/local/opt/openjdk/bin/java",    jar),
@@ -186,13 +204,25 @@ def _make_puml_candidates() -> list[list[str]]:
         j("java", "/usr/share/java/plantuml.jar"),
         j("java", "/usr/local/share/plantuml/plantuml.jar"),
     ]
+    return candidates
 
 
 _PUML_CANDIDATES: list[list[str]] = _make_puml_candidates()
-_PUML_CMD = None      # type: list[str] | None
-_PUML_CHECKED = False
+# Detection state. Only the GUI thread changes these (see _PumlRenderer._onDone);
+# the worker thread receives copies.
+_PUML_CMD = None        # type: list[str] | None   — working command, once found
+_PUML_FAIL_HTML = None  # type: str | None         — error shown until re-detection
+_PUML_GEN = 0           # bumped on reset, so results of an older run are not trusted
 _PUML_CACHE = {}      # {normalized_src: svg_or_error_html}
 _PUML_CACHE_MAX = 50
+
+
+def _puml_reset_detection():
+    """Forget the detected command and any failure, so the next render detects again."""
+    global _PUML_CMD, _PUML_FAIL_HTML, _PUML_GEN
+    _PUML_CMD = None
+    _PUML_FAIL_HTML = None
+    _PUML_GEN += 1
 
 
 def _normalize_puml(code: str) -> str:
@@ -202,92 +232,148 @@ def _normalize_puml(code: str) -> str:
     return src
 
 
-def _detect_plantuml():
-    global _PUML_CMD, _PUML_CHECKED
-    if _PUML_CHECKED:
-        return _PUML_CMD
-    _PUML_CHECKED = True
-    for cmd in _PUML_CANDIDATES:
-        exe = cmd[0]
-        if shutil.which(exe) is None and not Path(exe).is_file():
-            if len(cmd) >= 3 and cmd[1] == "-jar":
-                if not Path(cmd[2]).is_file():
-                    continue
-            elif exe not in ("java",):
-                continue
-        try:
-            probe = b"@startuml\nA -> B\n@enduml\n"
-            r = subprocess.run(
-                cmd + ["-tsvg", "-pipe", "-charset", "UTF-8"],
-                input=probe, capture_output=True, timeout=5,
-            )
-            if r.returncode == 0 and b"<svg" in r.stdout:
-                _PUML_CMD = cmd
-                return _PUML_CMD
-        except Exception:
-            continue
+def _puml_cache_put(src: str, value: str):
+    if src not in _PUML_CACHE and len(_PUML_CACHE) >= _PUML_CACHE_MAX:
+        _PUML_CACHE.pop(next(iter(_PUML_CACHE)))
+    _PUML_CACHE[src] = value
+
+
+class _PumlFailure(Exception):
+    """A PlantUML command could not produce SVG; str() is the reason shown to the user."""
+
+
+def _puml_candidate_problem(cmd: list[str]):
+    """Why *cmd* cannot run here (str), or None if its files exist."""
+    if shutil.which(cmd[0]) is None:
+        return f"実行ファイルが見つかりません: {cmd[0]}"
+    if "-jar" in cmd:
+        jar = cmd[cmd.index("-jar") + 1]
+        if not Path(jar).is_file():
+            return f"jar が見つかりません: {jar}"
     return None
 
 
-def _render_plantuml_svg(code: str) -> str:
-    src = _normalize_puml(code)
-    if src in _PUML_CACHE:
-        return _PUML_CACHE[src]
-    result = _do_render_plantuml(src)
-    if len(_PUML_CACHE) >= _PUML_CACHE_MAX:
-        _PUML_CACHE.pop(next(iter(_PUML_CACHE)))
-    _PUML_CACHE[src] = result
-    return result
-
-
-def _do_render_plantuml(src: str) -> str:
-    """Render *src* to SVG.
-
-    NOTE: this runs the PlantUML process synchronously on the GUI thread, so
-    the window is unresponsive while the JVM starts and renders. That is why
-    the render mode defaults to "manual" on Windows (see MarkdownEditor
-    .__init__); an hourglass cursor at least makes the wait explicit.
-
-    The override cursor is Windows-only: on macOS 27.2.1 + Qt 6.11,
-    setOverrideCursor(WaitCursor) crashed inside CoreGraphics
-    (QImage::toCGImage -> CGImageCreate), killing the app at startup when the
-    opened document contained a PlantUML block.
-    """
-    if os.name != "nt":
-        return _do_render_plantuml_impl(src)
-    QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
-    try:
-        return _do_render_plantuml_impl(src)
-    finally:
-        QApplication.restoreOverrideCursor()
-
-
-def _do_render_plantuml_impl(src: str) -> str:
-    cmd = _detect_plantuml()
-    if cmd is None:
-        return (
-            '<div class="plantuml-error">'
-            "⚠ PlantUML が見つかりません。インストールしてください。<br>"
-            "<code>brew install plantuml</code>  (macOS) / "
-            "<code>sudo apt install plantuml</code>  (Ubuntu)"
-            "</div>"
-        )
+def _puml_exec(cmd: list[str], srcs: list[str], delimited: bool) -> str:
+    """Run *cmd* once on *srcs* and return its stdout (contains at least one <svg>)."""
+    args = cmd + _PUML_ARGS + (["-pipedelimitor", _PUML_DELIM] if delimited else [])
+    timeout = _PUML_STARTUP_TIMEOUT + _PUML_PER_DIAGRAM_TIMEOUT * (len(srcs) - 1)
     try:
         r = subprocess.run(
-            cmd + ["-tsvg", "-pipe", "-charset", "UTF-8"],
-            input=src.encode("utf-8"), capture_output=True, timeout=20,
+            args, input=("\n".join(srcs) + "\n").encode("utf-8"),
+            capture_output=True, timeout=timeout,
+            # The windowed (no-console) Windows build would otherwise flash a
+            # console window for every java.exe / plantuml.bat it starts.
+            creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
         )
-        if r.returncode != 0:
-            err = r.stderr.decode("utf-8", errors="replace")[:300]
-            return f'<div class="plantuml-error">⚠ PlantUML エラー:<br><pre>{err}</pre></div>'
-        svg = r.stdout.decode("utf-8", errors="replace")
-        svg = re.sub(r'<\?xml[^>]*\?>', '', svg)
-        svg = re.sub(r'<!DOCTYPE[^>]*>', '', svg)
-        return svg.strip()
     except subprocess.TimeoutExpired:
-        return '<div class="plantuml-error">⚠ PlantUML タイムアウトしました。</div>'
-    except Exception as e:
-        return f'<div class="plantuml-error">⚠ PlantUML 実行エラー: {e}</div>'
+        raise _PumlFailure(f"{timeout} 秒以内に応答がありませんでした（タイムアウト）")
+    except OSError as e:
+        raise _PumlFailure(f"起動できませんでした: {e}")
+    out = r.stdout.decode("utf-8", errors="replace")
+    # A diagram with a syntax error still yields an SVG (an error image) with
+    # a non-zero exit code, so success is judged by the output, not the code.
+    if "<svg" not in out:
+        err = r.stderr.decode("utf-8", errors="replace").strip()[:500]
+        raise _PumlFailure(
+            f"終了コード {r.returncode} で SVG が出力されませんでした"
+            + (f"\n{err}" if err else "")
+        )
+    return out
+
+
+def _puml_clean_svg(svg: str) -> str:
+    svg = re.sub(r'<\?xml[^>]*\?>', '', svg)
+    svg = re.sub(r'<!DOCTYPE[^>]*>', '', svg)
+    return svg.strip()
+
+
+def _puml_render_with(cmd: list[str], srcs: list[str]) -> dict:
+    """Render every source in one JVM run; {src: svg}. Raises _PumlFailure."""
+    parts = _puml_exec(cmd, srcs, delimited=True).split(_PUML_DELIM)
+    if len(parts) == len(srcs) + 1:   # one part per diagram + trailing newline
+        return {s: _puml_clean_svg(p) for s, p in zip(srcs, parts)}
+    # A source holding several @startuml blocks, or a PlantUML too old for
+    # -pipedelimitor, breaks the one-part-per-source mapping: render one by one.
+    return {s: _puml_clean_svg(_puml_exec(cmd, [s], delimited=False)) for s in srcs}
+
+
+def _puml_cmd_text(cmd: list[str]) -> str:
+    return " ".join(cmd)
+
+
+def _puml_reason_html(reason: str) -> str:
+    # No raw newlines: a blank line could end Python-Markdown's raw-HTML block.
+    return _html_mod.escape(reason.strip()).replace("\n", "<br>")
+
+
+_PUML_INSTALL_HINT = (
+    "インストール: <code>brew install plantuml</code> (macOS) / "
+    "<code>sudo apt install plantuml</code> (Ubuntu) / "
+    "Java をインストールして JAVA_HOME を設定 (Windows)<br>"
+    "手動モードでは「▶ Render」ボタンで再検出します。"
+)
+
+
+def _puml_detect_failed_html(report: list[tuple[list[str], str, bool]]) -> str:
+    """Error box listing every candidate and why it did not work.
+
+    *report* holds (cmd, reason, was_run) per candidate.
+    """
+    ran     = [(c, r) for c, r, was_run in report if was_run]
+    skipped = [(c, r) for c, r, was_run in report if not was_run]
+    out = ['<div class="plantuml-error">⚠ PlantUML を実行できませんでした。<br>']
+    if ran:
+        out.append("実行したが失敗した候補:<ul>")
+        for c, r in ran:
+            out.append(f"<li><code>{_html_mod.escape(_puml_cmd_text(c))}</code><br>"
+                       f"{_puml_reason_html(r)}</li>")
+        out.append("</ul>")
+    else:
+        out.append("Java / PlantUML が見つかりませんでした。<br>")
+    if skipped:
+        out.append(f"<details><summary>見つからずスキップした候補 ({len(skipped)})</summary><ul>")
+        for c, r in skipped:
+            out.append(f"<li><code>{_html_mod.escape(_puml_cmd_text(c))}</code> — "
+                       f"{_puml_reason_html(r)}</li>")
+        out.append("</ul></details>")
+    out.append(_PUML_INSTALL_HINT + "</div>")
+    return "".join(out)
+
+
+def _puml_run_failed_html(cmd: list[str], reason: str) -> str:
+    return (
+        '<div class="plantuml-error">⚠ PlantUML の実行に失敗しました。<br>'
+        f"<code>{_html_mod.escape(_puml_cmd_text(cmd))}</code><br>"
+        f"{_puml_reason_html(reason)}<br>{_PUML_INSTALL_HINT}</div>"
+    )
+
+
+def _puml_work(srcs: list[str], known_cmd, candidates: list[list[str]]):
+    """Render *srcs* (runs on a worker thread; touches no globals).
+
+    Returns (results {src: svg}, cmd or None, fail_html or None). Detection
+    is the first render itself: each candidate is tried on the real diagrams
+    until one produces SVG, so no separate probe JVM is started.
+    """
+    if known_cmd is not None:
+        try:
+            return _puml_render_with(known_cmd, srcs), known_cmd, None
+        except _PumlFailure as e:
+            return {}, None, _puml_run_failed_html(known_cmd, str(e))
+    report = []
+    for cmd in candidates:
+        problem = _puml_candidate_problem(cmd)
+        if problem:
+            report.append((cmd, problem, False))
+            continue
+        # Run the full path which() found: on Windows, subprocess only adds
+        # ".exe" to a bare name, so "plantuml" would miss plantuml.bat/.cmd.
+        cmd = [shutil.which(cmd[0])] + cmd[1:]
+        try:
+            return _puml_render_with(cmd, srcs), cmd, None
+        except _PumlFailure as e:
+            report.append((cmd, str(e), True))
+    return {}, None, _puml_detect_failed_html(report)
 
 
 # ── Qt imports ────────────────────────────────────────────────────────────────
@@ -307,7 +393,7 @@ from PySide6.QtWebEngineCore import (
 )
 from PySide6.QtCore import (
     Qt, QTimer, QUrl, QMarginsF, Signal, QSettings, QStandardPaths,
-    QFileSystemWatcher, QSize, QEvent,
+    QFileSystemWatcher, QSize, QEvent, QObject,
 )
 from PySide6.QtGui import (
     QKeySequence, QTextCursor,
@@ -320,6 +406,96 @@ from themes import DARK, LIGHT
 from preview_html import _shell_html
 from editor_widget import CodeEditor
 from search_dialog import SearchDialog
+
+
+# ── PlantUML background renderer ─────────────────────────────────────────────
+
+class _PumlRenderer(QObject):
+    """Runs PlantUML on a worker thread, one batch at a time.
+
+    Tabs call request() with the diagram sources they lack; finished results
+    land in _PUML_CACHE and `updated` tells tabs to redraw from the cache.
+    Results are keyed by source, so a result for text that has since been
+    edited is harmless: it just sits in the cache.
+    """
+
+    updated = Signal(object)   # set of sources whose state changed
+    _done = Signal(object)     # worker thread → GUI thread
+
+    def __init__(self):
+        super().__init__()
+        self._busy = False
+        self._inflight: set[str] = set()
+        self._pending: dict[int, list[str]] = {}   # requester key → its latest missing sources
+        self._done.connect(self._onDone, Qt.ConnectionType.QueuedConnection)
+
+    def isQueued(self, src: str) -> bool:
+        return src in self._inflight or any(src in v for v in self._pending.values())
+
+    def request(self, key: int, srcs: list[str]):
+        """Replace requester *key*'s pending sources with *srcs*.
+
+        Replacing (not adding) drops the intermediate states typed while a
+        batch was running, so only the latest text gets rendered.
+        """
+        srcs = [s for s in dict.fromkeys(srcs)
+                if s not in _PUML_CACHE and s not in self._inflight]
+        if srcs:
+            self._pending[key] = srcs
+        else:
+            self._pending.pop(key, None)
+        self._startNext()
+
+    def cancel(self, key: int):
+        self._pending.pop(key, None)
+
+    def _startNext(self):
+        if self._busy or not self._pending:
+            return
+        srcs = [s for s in dict.fromkeys(s for v in self._pending.values() for s in v)
+                if s not in _PUML_CACHE]
+        self._pending.clear()
+        if not srcs:
+            return
+        if _PUML_FAIL_HTML is not None:
+            # Detection already failed: wait for the user to ask for a retry.
+            self.updated.emit(set(srcs))
+            return
+        self._busy = True
+        self._inflight = set(srcs)
+        args = (srcs, _PUML_CMD, [list(c) for c in _PUML_CANDIDATES], _PUML_GEN)
+        threading.Thread(target=self._work, args=args, daemon=True).start()
+
+    def _work(self, srcs, known_cmd, candidates, gen):
+        try:
+            outcome = _puml_work(srcs, known_cmd, candidates)
+        except Exception as e:   # never leave the renderer stuck in _busy
+            outcome = ({}, None, _puml_run_failed_html(
+                known_cmd or ["plantuml"], f"予期しないエラー: {e!r}"))
+        self._done.emit((srcs, gen, outcome))
+
+    def _onDone(self, payload):
+        global _PUML_CMD, _PUML_FAIL_HTML
+        srcs, gen, (results, cmd, fail_html) = payload
+        self._busy = False
+        self._inflight = set()
+        if gen == _PUML_GEN:
+            _PUML_CMD, _PUML_FAIL_HTML = cmd, fail_html
+        for s, svg in results.items():
+            _puml_cache_put(s, svg)
+        self.updated.emit(set(srcs))
+        self._startNext()
+
+
+_PUML_RENDERER = None   # type: _PumlRenderer | None
+
+
+def _puml_renderer() -> _PumlRenderer:
+    """The shared renderer, created on first use (on the GUI thread)."""
+    global _PUML_RENDERER
+    if _PUML_RENDERER is None:
+        _PUML_RENDERER = _PumlRenderer()
+    return _PUML_RENDERER
 
 
 # ── Branch arrow SVGs ─────────────────────────────────────────────────────────
@@ -1038,6 +1214,8 @@ class EditorTab(QWidget):
         self._tmp_html = None     # str | None  (temp file for preview)
         self._page_ready = False  # True once the shell page has finished loading
         self._pending_force_puml = False  # manual PlantUML render requested while loading
+        self._puml_shown = {}     # {block index: svg} last diagram shown, kept while re-rendering
+        self._puml_waiting = set()  # sources requested from the renderer, not yet back
         self._search_dlg = None   # SearchDialog | None
         self._saving = False      # True while we are writing the file ourselves
         self._disk_stamp = None   # (mtime_ns, size) of the content we last read/wrote
@@ -1048,6 +1226,8 @@ class EditorTab(QWidget):
 
         self._watcher = QFileSystemWatcher()
         self._watcher.fileChanged.connect(self._onExternalFileChange)
+
+        _puml_renderer().updated.connect(self._onPumlUpdated)
 
         self._buildUI()
 
@@ -1137,7 +1317,13 @@ class EditorTab(QWidget):
 
     # ── Markdown → HTML
 
-    def _mdToHtml(self, text: str, force_puml: bool = False) -> str:
+    def _mdToHtml(self, text: str, force_puml: bool = False):
+        """Return (html, missing): *missing* lists PlantUML sources to render.
+
+        Never runs PlantUML itself: diagrams come from _PUML_CACHE, and those
+        not there yet show a placeholder (or the previous diagram, dimmed)
+        until _PumlRenderer delivers them.
+        """
         text = re.sub(r'~~(.+?)~~', r'<del>\1</del>', text)
 
         # Auto-inject markdown="1" on <details> so the md_in_html extension
@@ -1156,17 +1342,33 @@ class EditorTab(QWidget):
             return f'\n<div class="mermaid" data-src="{attr}">{code}</div>\n'
         text = re.sub(r'```mermaid\n(.*?)```', mermaid_block, text, flags=re.DOTALL)
 
-        def plantuml_block(m):
-            if _PUML_RENDER_MODE == "manual" and not force_puml:
-                src = _normalize_puml(m.group(1))
-                if src in _PUML_CACHE:
-                    return f'\n<div class="plantuml">{_PUML_CACHE[src]}</div>\n'
-                return '\n<div class="plantuml-pending">⏸ PlantUML — ツールバーの「▶ Render」ボタンを押して図を生成</div>\n'
-            svg_or_err = _render_plantuml_svg(m.group(1))
-            return f'\n<div class="plantuml">{svg_or_err}</div>\n'
-        text = re.sub(r'```plantuml\n(.*?)```', plantuml_block, text, flags=re.DOTALL)
+        missing: list[str] = []
+        shown: dict[int, str] = {}
+        renderer = _puml_renderer()
+        block_no = iter(range(1 << 30))
 
-        return markdown.markdown(
+        def plantuml_block(m):
+            idx = next(block_no)
+            src = _normalize_puml(m.group(1))
+            if src in _PUML_CACHE:
+                shown[idx] = _PUML_CACHE[src]
+                return f'\n<div class="plantuml">{shown[idx]}</div>\n'
+            wanted = (_PUML_RENDER_MODE == "auto" or force_puml
+                      or renderer.isQueued(src))
+            if not wanted:
+                return '\n<div class="plantuml-pending">⏸ PlantUML — ツールバーの「▶ Render」ボタンを押して図を生成</div>\n'
+            if _PUML_FAIL_HTML is not None:
+                return f'\n<div class="plantuml">{_PUML_FAIL_HTML}</div>\n'
+            missing.append(src)
+            prev = self._puml_shown.get(idx)
+            if prev is not None:
+                shown[idx] = prev   # keep showing it until the new one arrives
+                return f'\n<div class="plantuml plantuml-stale">{prev}</div>\n'
+            return '\n<div class="plantuml-pending">⏳ PlantUML をレンダリング中…</div>\n'
+        text = re.sub(r'```plantuml\n(.*?)```', plantuml_block, text, flags=re.DOTALL)
+        self._puml_shown = shown
+
+        html = markdown.markdown(
             text,
             extensions=[
                 'markdown.extensions.extra',
@@ -1182,6 +1384,7 @@ class EditorTab(QWidget):
                 },
             },
         )
+        return html, missing
 
     # ── preview
 
@@ -1216,7 +1419,12 @@ class EditorTab(QWidget):
         if not self._page_ready:
             self._pending_force_puml |= force_puml
             return
-        body_html = self._mdToHtml(self.editor.toPlainText(), force_puml=force_puml)
+        body_html, missing = self._mdToHtml(self.editor.toPlainText(), force_puml=force_puml)
+        self._puml_waiting = set(missing)
+        if missing:
+            _puml_renderer().request(id(self), missing)
+        else:
+            _puml_renderer().cancel(id(self))
         js_string = json.dumps(body_html)
         self.preview.page().runJavaScript(f"""\
 var _sy = window.scrollY;
@@ -1236,6 +1444,11 @@ if (typeof mermaid !== 'undefined') {{
         }});
 }}
 """)
+
+    def _onPumlUpdated(self, srcs):
+        """A PlantUML batch finished: redraw if it covered a diagram we wait for."""
+        if self._puml_waiting & srcs:
+            self._updatePreview()
 
     # ── scroll sync
 
@@ -1599,6 +1812,12 @@ if (typeof mermaid !== 'undefined') {{
 
     def cleanup(self):
         self._preview_timer.stop()
+        renderer = _puml_renderer()
+        renderer.cancel(id(self))
+        try:
+            renderer.updated.disconnect(self._onPumlUpdated)
+        except (RuntimeError, TypeError):
+            pass
         watched = self._watcher.files()
         if watched:
             self._watcher.removePaths(watched)
@@ -1626,9 +1845,9 @@ class MarkdownEditor(QMainWindow):
         self._visible_dot_entries: list[str] = json.loads(
             self._settings.value("visible_dot_entries", "[]")
         )
-        # PlantUML renders synchronously on the GUI thread, and on Windows the
-        # JVM start-up cost turns every preview refresh into a visible freeze —
-        # so manual rendering is the default there.
+        # Manual rendering is the default on Windows, where JVM start-up is
+        # slow. Rendering no longer blocks the GUI thread (see _PumlRenderer),
+        # but auto mode still starts a JVM after each pause in typing.
         _apply_puml_settings(
             self._settings.value("puml_jvm_mem",      "1g"),
             int(self._settings.value("puml_limit_size", 32768)),
@@ -1911,6 +2130,8 @@ class MarkdownEditor(QMainWindow):
     # ── PlantUML manual render
 
     def _renderPuml(self):
+        if _PUML_FAIL_HTML is not None:
+            _puml_reset_detection()   # last detection failed: look for PlantUML again
         _PUML_CACHE.clear()
         tab = self._curTab()
         if tab:

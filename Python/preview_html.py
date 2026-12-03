@@ -140,6 +140,10 @@ def _shell_html(theme: dict, dark: bool, png_default_scale: int = 2) -> str:
     overflow-x: auto;
   }}
   .plantuml svg {{ max-width: 100%; height: auto; }}
+  /* previous diagram, shown dimmed while the edited one renders */
+  .plantuml-stale {{ opacity: .45; }}
+  .plantuml-error ul {{ margin: .4em 0; padding-left: 1.4em; text-align: left; }}
+  .plantuml-error details {{ margin: .4em 0; text-align: left; }}
   .plantuml-error {{
     margin: 1em 0; padding: 12px 16px;
     background: {"#3a1515" if dark else "#fff0f0"};
