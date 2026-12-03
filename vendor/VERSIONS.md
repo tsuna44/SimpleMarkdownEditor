@@ -7,27 +7,51 @@ HTML版・Python版で共有して使用します。
 
 | 項目 | 値 |
 |---|---|
-| バージョン | 11.13.0 |
-| 取得元 | https://cdn.jsdelivr.net/npm/mermaid@11.13.0/dist/mermaid.min.js |
+| バージョン | 12.4.1 |
+| 取得元 | https://cdn.jsdelivr.net/npm/mermaid@12.4.1/dist/mermaid.min.js |
 | 最新版確認 | https://www.npmjs.com/package/mermaid |
 
 **更新手順:**
 ```bash
-# 最新バージョンを確認
-curl -s https://registry.npmjs.org/mermaid/latest | python3 -c "import sys,json; print(json.load(sys.stdin)['version'])"
+# 現在版と最新版を確認
+python3 update_mermaid.py --check
 
-# バージョンを指定してダウンロード（例: 11.14.0）
-curl -fsSL "https://cdn.jsdelivr.net/npm/mermaid@11.14.0/dist/mermaid.min.js" \
-  -o vendor/mermaid.min.js
+# 最新版に更新（バージョン指定も可: python3 update_mermaid.py 12.4.1）
+python3 update_mermaid.py
 
-# VERSIONS.json と VERSIONS.md のバージョン番号を更新する
+# VERSIONS.md のバージョン番号を手で更新する
 ```
+
+`update_mermaid.py` は `vendor/mermaid.min.js`・`VERSIONS.json`・HTML版（埋め込みスクリプトと画面のバージョン表記）を更新します。
+
+## elk.bundled.js (elkjs)
+
+| 項目 | 値 |
+|---|---|
+| バージョン | 0.12.2 |
+| 取得元 | https://cdn.jsdelivr.net/npm/elkjs@0.12.2/lib/elk.bundled.js |
+| 最新版確認 | https://www.npmjs.com/package/elkjs |
+
+エッジ数が 20 以上の複雑な flowchart で、Mermaid のレイアウトエンジンとして自動適用されます（`defaultRenderer: 'elk'` を自動挿入）。
+
+**更新手順:**
+```bash
+# 現在版と最新版を確認
+python3 update_elk.py --check
+
+# 最新版に更新（バージョン指定も可: python3 update_elk.py 0.12.2）
+python3 update_elk.py
+
+# VERSIONS.md のバージョン番号を手で更新する
+```
+
+`update_elk.py` は `vendor/elk.bundled.js`・`VERSIONS.json`・HTML版（埋め込みスクリプトと画面のバージョン表記）を更新します。
 
 ## plantuml.jar
 
 | 項目 | 値 |
 |---|---|
-| バージョン | 1.2026.2 |
+| バージョン | 1.2026.10 |
 | 取得元 | https://github.com/plantuml/plantuml/releases |
 | 最新版確認 | https://plantuml.com/download |
 

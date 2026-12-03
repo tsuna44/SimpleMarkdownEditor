@@ -81,6 +81,15 @@ def main():
         print("ERROR: Could not find MERMAID_BEGIN/END markers in HTML file.", file=sys.stderr)
         sys.exit(1)
 
+    # Version label shown in the HTML editor's UI (update_elk.py updates the elkjs part)
+    new_content, label_count = re.subn(
+        r"(mermaid v)[\d.]+( / elkjs v)",
+        lambda m: m.group(1) + target + m.group(2),
+        new_content,
+    )
+    if label_count == 0:
+        print("WARNING: version label 'mermaid vX / elkjs vY' not found in HTML file.", file=sys.stderr)
+
     HTML_PATH.write_text(new_content, encoding="utf-8")
     print(f"Done. Updated v{cur} → v{target}")
     print(f"File: {HTML_PATH}")
