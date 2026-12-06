@@ -118,14 +118,87 @@ def _file_stamp(path: str):
 _REMOTE_ROOT_CACHE: dict[str, bool] = {}
 
 
+# Where macOS mounts network file systems: Finder's "Connect to Server" under
+# /Volumes, the automounter under /net and /Network. Paths elsewhere are taken
+# as local without a system call.
+_MAC_MOUNT_PARENTS = ("/Volumes/", "/net/", "/Network/", "/private/var/automount/")
+_MNT_LOCAL = 0x00001000   # <sys/mount.h>: file system is stored locally
+_MAC_STATFS = None        # (function, struct type), or False if unavailable
+
+
+def _mac_statfs():
+    """libc statfs() for macOS through ctypes, built on first use."""
+    global _MAC_STATFS
+    if _MAC_STATFS is not None:
+        return _MAC_STATFS
+    try:
+        import ctypes
+        import ctypes.util
+        import platform
+
+        class StatFS(ctypes.Structure):   # struct statfs, 64-bit inode layout
+            _fields_ = [
+                ("f_bsize", ctypes.c_uint32), ("f_iosize", ctypes.c_int32),
+                ("f_blocks", ctypes.c_uint64), ("f_bfree", ctypes.c_uint64),
+                ("f_bavail", ctypes.c_uint64), ("f_files", ctypes.c_uint64),
+                ("f_ffree", ctypes.c_uint64), ("f_fsid", ctypes.c_int32 * 2),
+                ("f_owner", ctypes.c_uint32), ("f_type", ctypes.c_uint32),
+                ("f_flags", ctypes.c_uint32), ("f_fssubtype", ctypes.c_uint32),
+                ("f_fstypename", ctypes.c_char * 16),
+                ("f_mntonname", ctypes.c_char * 1024),
+                ("f_mntfromname", ctypes.c_char * 1024),
+                ("f_flags_ext", ctypes.c_uint32), ("f_reserved", ctypes.c_uint32 * 7),
+            ]
+
+        libc = ctypes.CDLL(ctypes.util.find_library("c"), use_errno=True)
+        # On Intel the 64-bit-inode variant has its own symbol; on Apple
+        # silicon plain statfs already uses that layout.
+        fn = getattr(libc, "statfs$INODE64", None) \
+            if platform.machine() == "x86_64" else None
+        _MAC_STATFS = (fn or libc.statfs, StatFS)
+    except Exception:
+        _MAC_STATFS = False
+    return _MAC_STATFS
+
+
+def _is_remote_path_mac(p: str) -> bool:
+    parent = next((m for m in _MAC_MOUNT_PARENTS if p.startswith(m)), None)
+    if parent is None:
+        return False
+    # The mount point is the first component below the parent folder.
+    key = parent + p[len(parent):].split("/", 1)[0]
+    if key in _REMOTE_ROOT_CACHE:
+        return _REMOTE_ROOT_CACHE[key]
+    api = _mac_statfs()
+    if not api:
+        return False
+    import ctypes
+    fn, StatFS = api
+    st = StatFS()
+    if fn(os.fsencode(key), ctypes.byref(st)) != 0:
+        return False   # not mounted (yet): ask again next time
+    remote = not (st.f_flags & _MNT_LOCAL)
+    _REMOTE_ROOT_CACHE[key] = remote
+    return remote
+
+
 def _is_remote_path(path: str) -> bool:
-    """True if *path* lives on a Windows network share (UNC or mapped drive).
+    """True if *path* lives on a network share.
+
+    Windows: UNC path or mapped network drive. macOS: a volume mounted under
+    /Volumes, /net or /Network whose file system is not local (SMB, NFS,
+    WebDAV, AFP). Always False on other platforms.
 
     QFileSystemWatcher relies on OS change notifications that are not delivered
     reliably over SMB, and registering watches there costs network round trips,
     so remote paths are polled (see EditorTab.checkExternalChange) instead of
-    watched. Always False on non-Windows platforms.
+    watched.
     """
+    if sys.platform == "darwin":
+        try:
+            return _is_remote_path_mac(os.path.abspath(path))
+        except (OSError, ValueError):
+            return False
     if os.name != "nt":
         return False
     try:
@@ -728,6 +801,17 @@ _MARKDOWN_EXTS = frozenset({".md", ".markdown", ".txt"})
 _SEP_DATA = "__sep__"
 _PLACEHOLDER_DATA = "__placeholder__"
 _IS_DIR_ROLE = Qt.ItemDataRole.UserRole + 1
+# State of a root folder while it is being read: None once its contents are
+# shown, "pending" while the worker thread reads it, "error" if it could not be
+# read (e.g. a network share that is not connected).
+_ROOT_STATE_ROLE = Qt.ItemDataRole.UserRole + 2
+_ROOT_SLOW_MS = 300        # show "connecting…" only if reading takes longer
+_ROOT_TIMEOUT_MS = 15000   # give up waiting and show the root as unreachable
+
+
+def _display_name(path: str) -> str:
+    """Last component of *path*, or the path itself for a drive/share root."""
+    return os.path.basename(path.rstrip("\\/")) or path
 
 
 class _SepDelegate(QStyledItemDelegate):
@@ -755,6 +839,9 @@ class FileTreePanel(QWidget):
 
     openFile = Signal(str)
     requestOpenFolder = Signal()
+    rootsChanged = Signal()          # a root folder was added or removed
+    bookmarkToggled = Signal(str)    # add/remove this folder from the bookmarks
+    _scanDone = Signal(object)       # worker thread → GUI thread
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -776,8 +863,15 @@ class FileTreePanel(QWidget):
         open_btn.setObjectName("pane-open-btn")
         open_btn.setToolTip("フォルダを追加")
         open_btn.clicked.connect(self.requestOpenFolder)
+        self._bookmark_btn = QToolButton()
+        self._bookmark_btn.setText("★")
+        self._bookmark_btn.setObjectName("pane-open-btn")
+        self._bookmark_btn.setToolTip("ブックマーク")
+        self._bookmark_btn.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
+        self._bookmark_btn.hide()   # shown once setBookmarkMenu() gives it a menu
         hl.addWidget(files_lbl)
         hl.addStretch()
+        hl.addWidget(self._bookmark_btn)
         hl.addWidget(open_btn)
         lay.addWidget(header)
 
@@ -800,6 +894,13 @@ class FileTreePanel(QWidget):
         self._roots: list[str] = []
         self._path_to_item: dict[str, QStandardItem] = {}
         self._visible_dot_entries: set[str] = set()
+        self._bookmarked: set[str] = set()
+        # Root folders are read on a worker thread (see _scanRoot). Each read
+        # gets a generation number so a late result for a root that has since
+        # been removed or re-read is dropped.
+        self._root_gen: dict[str, int] = {}
+        self._gen_counter = 0
+        self._scanDone.connect(self._onRootScanned, Qt.ConnectionType.QueuedConnection)
         self._watcher = QFileSystemWatcher(self)
         self._watcher.directoryChanged.connect(self._onDirectoryChanged)
         # A single burst of file operations makes the OS emit many
@@ -817,22 +918,60 @@ class FileTreePanel(QWidget):
         self._visible_dot_entries = set(names)
         self._refreshAll()
 
+    def roots(self) -> list[str]:
+        """Root folders in display order, including ones not reachable now."""
+        return list(self._roots)
+
+    def setBookmarkMenu(self, menu: QMenu):
+        self._bookmark_btn.setMenu(menu)
+        self._bookmark_btn.show()
+
+    def setBookmarkedPaths(self, paths: list[str]):
+        """Folders offered as "remove from bookmarks" in the context menu."""
+        self._bookmarked = set(paths)
+
     def addRootPath(self, path: str) -> bool:
-        """Add a folder as a new root node. Returns True if added."""
-        p = Path(path).resolve()
-        if not p.is_dir():
-            return False
-        sp = str(p)
+        """Add a folder as a new root node. Returns True if added.
+
+        The folder is read on a worker thread, so a slow or disconnected
+        network share does not freeze the window: the root shows at once and
+        fills in when the read finishes, or is marked unreachable. Nothing
+        here touches the file system — abspath() instead of resolve() for the
+        same reason.
+        """
+        sp = os.path.abspath(path)
         if sp in self._roots:
+            self.revealRoot(sp)
             return False
         if self._roots:
             self._model.appendRow(self._makeSeparatorItem())
         self._roots.append(sp)
-        root_item = self._makeItem(p)
-        self._populateDir(root_item, p)
-        self._model.appendRow(root_item)
-        self._tree.expand(self._model.indexFromItem(root_item))
+        item = QStandardItem(self._folderLabel(_display_name(sp), True, expanded=False))
+        item.setData(sp, Qt.ItemDataRole.UserRole)
+        item.setData(False, _IS_DIR_ROLE)   # True once its contents are shown
+        item.setToolTip(sp)
+        item.setEditable(False)
+        font = item.font()
+        font.setBold(True)
+        item.setFont(font)
+        self._model.appendRow(item)
+        self._scanRoot(sp, item)
+        self.rootsChanged.emit()
         return True
+
+    def retryRoot(self, path: str):
+        """Read a root folder again (after it was unreachable)."""
+        item = self._rootItem(path)
+        if item is not None:
+            item.removeRows(0, item.rowCount())
+            self._scanRoot(path, item)
+
+    def revealRoot(self, path: str):
+        item = self._rootItem(path)
+        if item is not None:
+            index = self._model.indexFromItem(item)
+            self._tree.setCurrentIndex(index)
+            self._tree.scrollTo(index)
 
     def setRootPath(self, path: str):
         """Clear all roots and show a single folder (backward-compat for auto-root)."""
@@ -841,7 +980,7 @@ class FileTreePanel(QWidget):
 
     def removeRootPath(self, path: str):
         """Remove a root folder from the tree."""
-        sp = str(Path(path).resolve())
+        sp = os.path.abspath(path)
         if sp not in self._roots:
             return
 
@@ -868,8 +1007,80 @@ class FileTreePanel(QWidget):
                          if w == sp or w.startswith(prefix)]
         if stale_watched:
             self._watcher.removePaths(stale_watched)
+        self._root_gen.pop(sp, None)
+        self.rootsChanged.emit()
 
     # ── Internal ──────────────────────────────────────────────────────────────
+
+    def _rootItem(self, sp: str) -> QStandardItem | None:
+        for row in range(self._model.rowCount()):
+            item = self._model.item(row)
+            if item is not None and item.data(Qt.ItemDataRole.UserRole) == sp:
+                return item
+        return None
+
+    def _scanRoot(self, sp: str, item: QStandardItem):
+        self._gen_counter += 1
+        gen = self._gen_counter
+        self._root_gen[sp] = gen
+        item.setData("pending", _ROOT_STATE_ROLE)
+        QTimer.singleShot(_ROOT_SLOW_MS, self, lambda: self._onRootSlow(sp, gen))
+        QTimer.singleShot(_ROOT_TIMEOUT_MS, self, lambda: self._onRootTimeout(sp, gen))
+        threading.Thread(target=self._scanWorker, args=(sp, gen), daemon=True).start()
+
+    def _scanWorker(self, sp: str, gen: int):
+        # Runs on a worker thread: anything here may block on the network.
+        try:
+            _is_remote_path(sp)   # fills the cache that _populateDir consults
+            with os.scandir(sp) as it:
+                result = [(e.name, e.is_dir()) for e in it]
+        except OSError as e:
+            result = e.strerror or str(e)
+        except Exception as e:   # never leave the root stuck in "pending"
+            result = repr(e)
+        try:
+            self._scanDone.emit((sp, gen, result))
+        except RuntimeError:
+            pass   # the panel was destroyed while the read was blocked
+
+    def _currentRoot(self, sp: str, gen: int) -> QStandardItem | None:
+        if self._root_gen.get(sp) != gen:
+            return None
+        return self._rootItem(sp)
+
+    def _onRootSlow(self, sp: str, gen: int):
+        item = self._currentRoot(sp, gen)
+        if item is not None and item.data(_ROOT_STATE_ROLE) == "pending":
+            item.setText(f"⏳  {_display_name(sp)}  （接続中…）")
+
+    def _onRootTimeout(self, sp: str, gen: int):
+        item = self._currentRoot(sp, gen)
+        if item is not None and item.data(_ROOT_STATE_ROLE) == "pending":
+            self._setRootError(item, sp, "応答がありません")
+
+    def _setRootError(self, item: QStandardItem, sp: str, reason: str):
+        item.setData("error", _ROOT_STATE_ROLE)
+        item.setData(False, _IS_DIR_ROLE)
+        item.removeRows(0, item.rowCount())
+        item.setText(f"⚠  {_display_name(sp)}  （接続できません）")
+        item.setToolTip(f"{sp}\n{reason}\n右クリック →「再接続」で再試行できます")
+
+    def _onRootScanned(self, payload):
+        sp, gen, result = payload
+        # A result that arrives after the timeout still counts, as long as the
+        # root was not removed or re-read meanwhile.
+        item = self._currentRoot(sp, gen)
+        if item is None:
+            return
+        if isinstance(result, str):
+            self._setRootError(item, sp, result)
+            return
+        item.setData(None, _ROOT_STATE_ROLE)
+        item.setData(True, _IS_DIR_ROLE)
+        item.setText(self._folderLabel(_display_name(sp), True, expanded=False))
+        item.setToolTip(sp)
+        self._populateDir(item, Path(sp), entries=result)
+        self._tree.expand(self._model.indexFromItem(item))
 
     def _makeSeparatorItem(self) -> QStandardItem:
         item = QStandardItem()
@@ -886,6 +1097,7 @@ class FileTreePanel(QWidget):
     def _clearAll(self):
         self._model.clear()
         self._roots.clear()
+        self._root_gen.clear()
         self._path_to_item.clear()
         watched = self._watcher.directories()
         if watched:
@@ -915,7 +1127,13 @@ class FileTreePanel(QWidget):
             return name
         return f"{'📂' if expanded else '📁'}  {name}"
 
-    def _populateDir(self, item: QStandardItem, path: Path):
+    def _populateDir(self, item: QStandardItem, path: Path,
+                     entries: list[tuple[str, bool]] | None = None):
+        """Fill *item* with the contents of *path*.
+
+        *entries* is the (name, is_dir) listing when the caller already read
+        it (a root folder, read on a worker thread); otherwise it is read here.
+        """
         sp = str(path)
         self._path_to_item[sp] = item
         # Network shares do not deliver change notifications reliably, and each
@@ -923,13 +1141,14 @@ class FileTreePanel(QWidget):
         if not _is_remote_path(sp):
             self._watcher.addPath(sp)
         item.removeRows(0, item.rowCount())
-        try:
-            # os.scandir caches the directory-entry type, so is_dir() below
-            # needs no extra stat call per entry (Path.iterdir() does).
-            with os.scandir(sp) as it:
-                entries = [(e.name, e.is_dir()) for e in it]
-        except OSError:
-            return
+        if entries is None:
+            try:
+                # os.scandir caches the directory-entry type, so is_dir() below
+                # needs no extra stat call per entry (Path.iterdir() does).
+                with os.scandir(sp) as it:
+                    entries = [(e.name, e.is_dir()) for e in it]
+            except OSError:
+                return
         entries.sort(key=lambda e: (not e[1], e[0].lower()))
         for name, is_dir in entries:
             if name.startswith('.') and name not in self._visible_dot_entries:
@@ -1008,6 +1227,8 @@ class FileTreePanel(QWidget):
             item = self._model.item(row)
             if item is None or item.data(Qt.ItemDataRole.UserRole) == _SEP_DATA:
                 continue
+            if item.data(_ROOT_STATE_ROLE) is not None:
+                continue   # still being read, or unreachable
             path = item.data(Qt.ItemDataRole.UserRole)
             was_expanded = self._tree.isExpanded(self._model.indexFromItem(item))
             expanded = self._capturedExpandedPaths(item)
@@ -1038,6 +1259,8 @@ class FileTreePanel(QWidget):
 
     def _onClicked(self, index):
         path = index.data(Qt.ItemDataRole.UserRole)
+        if index.data(_ROOT_STATE_ROLE) is not None:
+            return   # a root still being read, or unreachable: no stat on it
         if path and path != _SEP_DATA and Path(path).is_file():
             self.openFile.emit(path)
 
@@ -1053,12 +1276,20 @@ class FileTreePanel(QWidget):
         path = index.data(Qt.ItemDataRole.UserRole)
         if not path or path in (_SEP_DATA, _PLACEHOLDER_DATA):
             return
+        state = index.data(_ROOT_STATE_ROLE)
+        is_root = path in self._roots
         copy_act = menu.addAction("📋  パスをコピー")
         # Remote folders are not watched (see _populateDir), so an explicit
         # refresh is the only way to pick up changes made on the server.
-        refresh_act = menu.addAction("🔄  更新")
+        refresh_act = menu.addAction("🔄  更新" if state is None else "🔄  再接続")
+        bookmark_act = None
+        if is_root or index.data(_IS_DIR_ROLE):
+            menu.addSeparator()
+            bookmark_act = menu.addAction(
+                "☆  ブックマークから外す" if path in self._bookmarked
+                else "★  ブックマークに追加")
         remove_act = None
-        if path in self._roots:
+        if is_root:
             menu.addSeparator()
             remove_act = menu.addAction("フォルダをツリーから削除")
         menu.addSeparator()
@@ -1067,8 +1298,13 @@ class FileTreePanel(QWidget):
         if chosen == copy_act:
             QApplication.clipboard().setText(path)
         elif chosen is not None and chosen == refresh_act:
-            self.refreshPath(path if path in self._path_to_item
-                             else str(Path(path).parent))
+            if state is not None:
+                self.retryRoot(path)
+            else:
+                self.refreshPath(path if path in self._path_to_item
+                                 else str(Path(path).parent))
+        elif chosen is not None and chosen == bookmark_act:
+            self.bookmarkToggled.emit(path)
         elif chosen is not None and chosen == remove_act:
             self.removeRootPath(path)
         elif chosen is not None and chosen == open_act:
@@ -1076,6 +1312,63 @@ class FileTreePanel(QWidget):
 
 
 _RECENT_MAX = 10
+
+
+def _bookmark_label(path: str) -> str:
+    """Display text for a bookmarked folder: its name, then where it is."""
+    parent = os.path.dirname(path.rstrip("\\/"))
+    return f"{_display_name(path)}    —  {parent}" if parent else path
+
+
+class BookmarkDialog(QDialog):
+    """Reorder and remove bookmarked folders."""
+
+    def __init__(self, paths: list[str], parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("ブックマークを編集")
+        self.resize(560, 320)
+        lay = QHBoxLayout(self)
+        self._list = QListWidget()
+        for p in paths:
+            item = QListWidgetItem(_bookmark_label(p))
+            item.setToolTip(p)
+            item.setData(Qt.ItemDataRole.UserRole, p)
+            self._list.addItem(item)
+        self._list.setCurrentRow(0)
+        lay.addWidget(self._list, 1)
+
+        side = QVBoxLayout()
+        for label, cb in (("上へ", lambda: self._move(-1)),
+                          ("下へ", lambda: self._move(1)),
+                          ("削除", self._remove)):
+            btn = QPushButton(label)
+            btn.clicked.connect(cb)
+            side.addWidget(btn)
+        side.addStretch()
+        buttons = QDialogButtonBox(
+            QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel,
+            Qt.Orientation.Vertical)
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
+        side.addWidget(buttons)
+        lay.addLayout(side)
+
+    def _move(self, step: int):
+        row = self._list.currentRow()
+        dest = row + step
+        if row < 0 or not 0 <= dest < self._list.count():
+            return
+        self._list.insertItem(dest, self._list.takeItem(row))
+        self._list.setCurrentRow(dest)
+
+    def _remove(self):
+        row = self._list.currentRow()
+        if row >= 0:
+            self._list.takeItem(row)
+
+    def paths(self) -> list[str]:
+        return [self._list.item(i).data(Qt.ItemDataRole.UserRole)
+                for i in range(self._list.count())]
 
 # External-change polling: normal cadence, and the backoff used when a stat()
 # takes long enough to be felt (an unresponsive share), so a dead server slows
@@ -1845,6 +2138,16 @@ class MarkdownEditor(QMainWindow):
         self._visible_dot_entries: list[str] = json.loads(
             self._settings.value("visible_dot_entries", "[]")
         )
+        self._bookmarks: list[str] = json.loads(
+            self._settings.value("bookmarks", "[]")
+        )
+        # Root folders of the file tree from the last session. They are read
+        # only when the tree is first shown (see _showFileTree), so a hidden
+        # tree never reaches out to a network share at start-up.
+        self._restore_roots: list[str] = json.loads(
+            self._settings.value("tree_roots", "[]")
+        )
+        tree_visible = self._settings.value("tree_visible", False, type=bool)
         # Manual rendering is the default on Windows, where JVM start-up is
         # slow. Rendering no longer blocks the GUI thread (see _PumlRenderer),
         # but auto mode still starts a JVM after each pause in typing.
@@ -1859,7 +2162,9 @@ class MarkdownEditor(QMainWindow):
             self._settings.value("external_change_action", "notify"))
 
         self._outline_timer = QTimer(singleShot=True, interval=300)
-        self._folder_manually_set = False
+        # Saved roots replace the tree's follow-the-current-file behaviour,
+        # just as a folder opened by hand does.
+        self._folder_manually_set = bool(self._restore_roots)
 
         # Polling backstop for external changes: QFileSystemWatcher misses them
         # on network shares, and a single stat() per tick is cheap.
@@ -1878,6 +2183,9 @@ class MarkdownEditor(QMainWindow):
 
         if initial_file and Path(initial_file).exists():
             self._loadFileIntoTab(self._curTab(), initial_file)
+        if tree_visible:
+            # After the window is up, so the folders are read behind it.
+            QTimer.singleShot(0, self._showFileTree)
         # else the first tab already has _DEFAULT_MD
 
     # ── Drag & Drop
@@ -1940,6 +2248,10 @@ class MarkdownEditor(QMainWindow):
         self._file_tree.setVisibleDotEntries(self._visible_dot_entries)
         self._file_tree.openFile.connect(self._openOrSwitchToFile)
         self._file_tree.requestOpenFolder.connect(self._openFolder)
+        self._file_tree.rootsChanged.connect(self._saveTreeRoots)
+        self._file_tree.bookmarkToggled.connect(self._toggleBookmark)
+        self._file_tree.setBookmarkedPaths(self._bookmarks)
+        self._file_tree.setBookmarkMenu(self._bookmark_menu)   # built by _buildToolbar
 
         sidebar_splitter = QSplitter(Qt.Orientation.Vertical)
         sidebar_splitter.addWidget(self._open_editors)
@@ -2007,6 +2319,11 @@ class MarkdownEditor(QMainWindow):
         self._recent_menu = QMenu("🕐  最近使ったファイル", file_menu)
         file_menu.addMenu(self._recent_menu)
         self._recent_menu.aboutToShow.connect(self._buildRecentMenu)
+        # Bookmarked folders — also offered by the ★ button above the file tree
+        self._bookmark_menu = QMenu("★  ブックマーク", file_menu)
+        self._bookmark_menu.setToolTipsVisible(True)
+        file_menu.addMenu(self._bookmark_menu)
+        self._bookmark_menu.aboutToShow.connect(self._buildBookmarkMenu)
         file_menu.addSeparator()
         self._reloadMenuAct = QAction("🔄  再読み込み", self)
         self._reloadMenuAct.setShortcuts([QKeySequence("F5"), QKeySequence("Ctrl+R")])
@@ -2739,8 +3056,22 @@ class MarkdownEditor(QMainWindow):
         if self._file_tree_dock.isVisible():
             self._file_tree_dock.hide()
         else:
-            self._file_tree_dock.show()
-            self._updateFileTreeRoot()
+            self._showFileTree()
+
+    def _showFileTree(self):
+        self._file_tree_dock.show()
+        if self._restore_roots:
+            roots, self._restore_roots = self._restore_roots, []
+            for root in roots:
+                self._file_tree.addRootPath(root)
+        self._updateFileTreeRoot()
+
+    def _saveTreeRoots(self):
+        # Only folders the user chose are kept: the automatic root that follows
+        # the current file is not. Until the saved roots are restored, the tree
+        # does not hold them yet, so saving then would lose them.
+        if self._folder_manually_set and not self._restore_roots:
+            self._settings.setValue("tree_roots", json.dumps(self._file_tree.roots()))
 
     def _updateFileTreeRoot(self):
         if not self._file_tree_dock.isVisible():
@@ -2758,9 +3089,56 @@ class MarkdownEditor(QMainWindow):
         if folder:
             self._folder_manually_set = True
             self._setLastDir(folder)
+            self._showFileTree()   # restores saved roots first, keeping their order
             self._file_tree.addRootPath(folder)
-            if not self._file_tree_dock.isVisible():
-                self._file_tree_dock.show()
+
+    # ── Bookmarks
+
+    def _setBookmarks(self, paths: list[str]):
+        self._bookmarks = paths
+        self._settings.setValue("bookmarks", json.dumps(paths))
+        self._file_tree.setBookmarkedPaths(paths)
+
+    def _toggleBookmark(self, path: str):
+        path = os.path.abspath(path)
+        if path in self._bookmarks:
+            self._setBookmarks([p for p in self._bookmarks if p != path])
+        else:
+            self._setBookmarks(self._bookmarks + [path])
+
+    def _addBookmarkByDialog(self):
+        folder = QFileDialog.getExistingDirectory(
+            self, "ブックマークするフォルダ", self._last_dir)
+        if folder:
+            folder = os.path.abspath(folder)
+            if folder not in self._bookmarks:
+                self._setBookmarks(self._bookmarks + [folder])
+
+    def _openBookmark(self, path: str):
+        self._folder_manually_set = True
+        self._showFileTree()
+        self._file_tree.addRootPath(path)   # already a root: just scrolls to it
+
+    def _buildBookmarkMenu(self):
+        # Built from the saved list alone: listing must not touch a share that
+        # may be disconnected. An unreachable folder shows up in the tree.
+        m = self._bookmark_menu
+        m.clear()
+        for path in self._bookmarks:
+            a = m.addAction(_bookmark_label(path).replace("&", "&&"))  # not a mnemonic
+            a.setToolTip(path)
+            a.triggered.connect(lambda checked=False, p=path: self._openBookmark(p))
+        if not self._bookmarks:
+            m.addAction("(なし)").setEnabled(False)
+        m.addSeparator()
+        m.addAction("★  フォルダをブックマーク…", self._addBookmarkByDialog)
+        edit = m.addAction("ブックマークを編集…", self._editBookmarks)
+        edit.setEnabled(bool(self._bookmarks))
+
+    def _editBookmarks(self):
+        dlg = BookmarkDialog(self._bookmarks, self)
+        if dlg.exec() == QDialog.DialogCode.Accepted:
+            self._setBookmarks(dlg.paths())
 
     # ── Theme / font size
 
@@ -2884,6 +3262,7 @@ class MarkdownEditor(QMainWindow):
                 border: none; padding: 0 2px; font-size: 11px;
             }}
             QToolButton#pane-open-btn:hover {{ color: {t["accent"]}; }}
+            QToolButton#pane-open-btn::menu-indicator {{ image: none; width: 0; }}
             QTreeView#file-tree {{
                 background: {t["surface"]}; color: {t["text"]};
                 border: none; outline: none;
@@ -3014,6 +3393,7 @@ class MarkdownEditor(QMainWindow):
                 event.ignore()
                 return
         self._extcheck_timer.stop()
+        self._settings.setValue("tree_visible", self._file_tree_dock.isVisible())
         for i in range(self.tabs.count()):
             self.tabs.widget(i).cleanup()
         event.accept()
