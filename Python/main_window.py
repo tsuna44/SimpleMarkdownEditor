@@ -1396,6 +1396,10 @@ def _share_responds(path: str) -> bool:
     errors quickly (file not there yet, access denied) still counts as an
     answer: the real open() reports that error. At most one probe per path is
     in flight, so retrying against a dead server does not pile up threads.
+
+    The wait cursor is Windows-only: on macOS 27.2.1 + Qt 6.11,
+    setOverrideCursor(WaitCursor) crashed inside CoreGraphics
+    (QImage::toCGImage -> CGImageCreate); see commit 01515e0.
     """
     if not _is_remote_path(path):
         return True
@@ -1425,11 +1429,14 @@ def _share_responds(path: str) -> bool:
     poll.timeout.connect(lambda: done.is_set() and loop.quit())
     deadline.start()
     poll.start()
-    QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+    wait_cursor = os.name == "nt"
+    if wait_cursor:
+        QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
     try:
         loop.exec(QEventLoop.ProcessEventsFlag.ExcludeUserInputEvents)
     finally:
-        QApplication.restoreOverrideCursor()
+        if wait_cursor:
+            QApplication.restoreOverrideCursor()
         poll.stop()
         deadline.stop()
     return done.is_set()
