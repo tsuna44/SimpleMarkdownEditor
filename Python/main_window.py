@@ -12,7 +12,6 @@ import shutil
 import subprocess
 import tempfile
 import threading
-import time
 from pathlib import Path
 
 import markdown
@@ -1370,12 +1369,14 @@ class BookmarkDialog(QDialog):
         return [self._list.item(i).data(Qt.ItemDataRole.UserRole)
                 for i in range(self._list.count())]
 
-# External-change polling: normal cadence, and the backoff used when a stat()
-# takes long enough to be felt (an unresponsive share), so a dead server slows
-# the editor down once instead of every tick.
+# External-change polling: normal cadence, and the backoff used while a
+# network file's server does not answer. A remote file's stat() runs on a
+# worker thread (a dead SMB server can block it for minutes, which froze the
+# whole window when it ran on the GUI thread); one that has not returned after
+# _EXTCHECK_OFFLINE_MS marks the tab offline.
 _EXTCHECK_INTERVAL_MS = 3000
 _EXTCHECK_SLOW_INTERVAL_MS = 30000
-_EXTCHECK_SLOW_SECONDS = 0.5
+_EXTCHECK_OFFLINE_MS = 5000
 
 _DEFAULT_MD = """\
 # Simple Markdown Editor
@@ -1495,6 +1496,8 @@ class EditorTab(QWidget):
     titleChanged = Signal(str)      # emitted when filename or modified-flag changes
     externalChanged = Signal(str)   # emitted with the path when disk content differs
     reloaded = Signal(str)          # emitted with the path after a successful reload
+    offlineChanged = Signal(bool)   # a network file's server stopped / resumed answering
+    _statDone = Signal(object)      # worker thread → GUI thread: (token, path, stamp)
 
     def __init__(self, dark=False, font_size=14, parent=None):
         super().__init__(parent)
@@ -1513,12 +1516,16 @@ class EditorTab(QWidget):
         self._saving = False      # True while we are writing the file ourselves
         self._disk_stamp = None   # (mtime_ns, size) of the content we last read/wrote
         self._watch_enabled = False   # False for network paths — polled instead
+        self._stat_busy = False   # a background stat() of a network file is running
+        self._stat_token = 0      # bumped whenever _disk_stamp is set by us
+        self._offline = False     # the network file's server is not answering
 
         self._preview_timer = QTimer(singleShot=True, interval=300)
         self._preview_timer.timeout.connect(self._updatePreview)
 
         self._watcher = QFileSystemWatcher()
         self._watcher.fileChanged.connect(self._onExternalFileChange)
+        self._statDone.connect(self._onStatDone)
 
         _puml_renderer().updated.connect(self._onPumlUpdated)
 
@@ -1799,9 +1806,7 @@ if (typeof mermaid !== 'undefined') {{
         self._modified = False
         self.editor.setPlainText(content)
         self._modified = False
-        self._disk_stamp = _file_stamp(path)
-        self._watch_enabled = not _is_remote_path(path)
-        self._ensureWatched()
+        self._recordDiskStamp()
         self._change_bar.hide()
         self._refreshTitle()
         return True
@@ -1850,13 +1855,11 @@ if (typeof mermaid !== 'undefined') {{
         # Record what we just wrote before clearing the flag: the watcher's
         # signal arrives later, through the event loop, so the flag alone
         # cannot tell our own save apart from someone else's.
-        self._disk_stamp = _file_stamp(self._file)
+        # Some editors replace the file (unlink + create), so the watch is
+        # re-armed here; re-evaluating _watch_enabled also arms it after
+        # "Save As", where the tab gets a path for the first time.
+        self._recordDiskStamp()
         self._saving = False
-        # Some editors replace the file (unlink + create), re-add after save.
-        # Re-evaluating _watch_enabled also arms the watcher after "Save As",
-        # where the tab gets a path for the first time.
-        self._watch_enabled = not _is_remote_path(self._file)
-        self._ensureWatched()
         self._modified = False
         self._change_bar.hide()
         self._refreshTitle()
@@ -1876,23 +1879,80 @@ if (typeof mermaid !== 'undefined') {{
         if self._file not in self._watcher.files():
             self._watcher.addPath(self._file)
 
-    def checkExternalChange(self) -> bool:
-        """Poll the file's stamp and report a change. Costs a single stat()."""
+    def _recordDiskStamp(self):
+        """Note the stamp of what we just read or wrote, and arm the watcher.
+
+        Bumping the token discards a background stat() that started before
+        this point: its stamp is older than ours and would look like an
+        external change.
+        """
+        self._stat_token += 1
+        self._setOffline(False)
+        self._disk_stamp = _file_stamp(self._file)
+        self._watch_enabled = not _is_remote_path(self._file)
+        self._ensureWatched()
+
+    def checkExternalChange(self):
+        """Poll the file's stamp and report a change. Costs a single stat().
+
+        A local file is stat'ed here. A network file is stat'ed on a worker
+        thread, because a server that went away (shut down, unplugged) can
+        block the call for minutes; the result arrives in _onStatDone. At most
+        one such stat() per tab is in flight, so a dead server never piles up
+        threads.
+        """
         if not self._file or self._saving:
-            return False
-        stamp = _file_stamp(self._file)
+            return
+        if self._watch_enabled:
+            self._applyStamp(_file_stamp(self._file))
+            return
+        if self._stat_busy:
+            return
+        self._stat_busy = True
+        token, path = self._stat_token, self._file
+        QTimer.singleShot(_EXTCHECK_OFFLINE_MS, self,
+                          lambda: self._onStatSlow(token))
+        threading.Thread(target=self._statWorker, args=(token, path),
+                         daemon=True).start()
+
+    def _statWorker(self, token: int, path: str):
+        # Runs on a worker thread: may block for as long as the share hangs.
+        stamp = _file_stamp(path)
+        try:
+            self._statDone.emit((token, path, stamp))
+        except RuntimeError:
+            pass   # the tab was closed while the call was blocked
+
+    def _onStatSlow(self, token: int):
+        if self._stat_busy and token == self._stat_token:
+            self._setOffline(True)
+
+    def _onStatDone(self, result):
+        token, path, stamp = result
+        self._stat_busy = False
+        if token != self._stat_token or path != self._file:
+            return   # we saved / reloaded / switched files meanwhile
+        if stamp is not None:
+            self._setOffline(False)
+        self._applyStamp(stamp)
+
+    def _setOffline(self, offline: bool):
+        if self._offline != offline:
+            self._offline = offline
+            self.offlineChanged.emit(offline)
+
+    def _applyStamp(self, stamp):
         if stamp is None:
             # Deleted, or the share is offline — keep the buffer as it is.
-            return False
+            return
         self._ensureWatched()
         if self._disk_stamp is None:
             self._disk_stamp = stamp
-            return False
+            return
         if stamp == self._disk_stamp:
-            return False
+            return
         self._disk_stamp = stamp
         self._onExternalChangeDetected()
-        return True
 
     def _onExternalFileChange(self, path: str):
         if path != self._file:
@@ -1940,9 +2000,7 @@ if (typeof mermaid !== 'undefined') {{
         QTimer.singleShot(0, lambda: self.editor.verticalScrollBar().setValue(
             min(scroll, self.editor.verticalScrollBar().maximum())))
 
-        self._disk_stamp = _file_stamp(self._file)
-        self._watch_enabled = not _is_remote_path(self._file)
-        self._ensureWatched()
+        self._recordDiskStamp()
         self._change_bar.hide()
         self._refreshTitle()
         self.reloaded.emit(self._file)
@@ -2111,6 +2169,7 @@ if (typeof mermaid !== 'undefined') {{
             renderer.updated.disconnect(self._onPumlUpdated)
         except (RuntimeError, TypeError):
             pass
+        self._stat_token += 1   # a stat() still blocked on a share is ignored
         watched = self._watcher.files()
         if watched:
             self._watcher.removePaths(watched)
@@ -2555,6 +2614,8 @@ class MarkdownEditor(QMainWindow):
         tab.titleChanged.connect(lambda title, t=tab: self._onTabTitleChanged(t, title))
         tab.externalChanged.connect(self._onTabExternalChanged)
         tab.reloaded.connect(self._onTabReloaded)
+        tab.offlineChanged.connect(
+            lambda offline, t=tab: self._onTabOfflineChanged(t, offline))
         tab.editor.cursorPositionChanged.connect(self._updateStatus)
         tab.editor.textChanged.connect(self._updateStatus)
         tab.editor.textChanged.connect(lambda t=tab: self._onTabTextChanged(t))
@@ -2619,6 +2680,7 @@ class MarkdownEditor(QMainWindow):
         if tab:
             # Only the active tab is polled, so catch up on switching to one.
             tab.checkExternalChange()
+            self._updateExtcheckInterval()
             self.setWindowTitle(f"Markdown Editor — {tab.tabTitle()}")
             self._updateReloadAction()
             self._updateStatus()
@@ -2736,15 +2798,26 @@ class MarkdownEditor(QMainWindow):
         tab = self._curTab()
         if not tab:
             return
-        started = time.monotonic()
         tab.checkExternalChange()
-        elapsed = time.monotonic() - started
-        # A slow stat() means the share is not answering; back off so the GUI
-        # thread is not blocked again every few seconds.
-        interval = (_EXTCHECK_SLOW_INTERVAL_MS if elapsed > _EXTCHECK_SLOW_SECONDS
+        self._updateExtcheckInterval()
+
+    def _updateExtcheckInterval(self):
+        # While the active tab's server is not answering, retry less often.
+        tab = self._curTab()
+        interval = (_EXTCHECK_SLOW_INTERVAL_MS if tab and tab._offline
                     else _EXTCHECK_INTERVAL_MS)
         if self._extcheck_timer.interval() != interval:
             self._extcheck_timer.setInterval(interval)
+
+    def _onTabOfflineChanged(self, tab, offline: bool):
+        if tab is self._curTab():
+            self._updateExtcheckInterval()
+        name = Path(tab._file).name if tab._file else ""
+        if offline:
+            self.statusBar().showMessage(
+                f"接続先が応答しません: {name} — 編集内容は保持しています", 10000)
+        else:
+            self.statusBar().showMessage(f"接続が回復しました: {name}", 5000)
 
     def _onTabExternalChanged(self, path: str):
         self.statusBar().showMessage(
@@ -3037,7 +3110,10 @@ class MarkdownEditor(QMainWindow):
 
     def _buildRecentMenu(self):
         self._recent_menu.clear()
-        valid = [p for p in self._recent_files if Path(p).exists()]
+        # A network path is listed without checking: exists() on a share whose
+        # server is down blocks the GUI thread. Opening it reports the error.
+        valid = [p for p in self._recent_files
+                 if _is_remote_path(p) or Path(p).exists()]
         if not valid:
             a = self._recent_menu.addAction("(なし)")
             a.setEnabled(False)
