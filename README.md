@@ -31,9 +31,9 @@ Python/PySide6 製のMarkdownエディタ。Mermaid・PlantUMLのインライン
 | 依存ライブラリ | バージョン |
 |---|---|
 | Python | 3.10 以上 |
-| PySide6 | 6.10 以上 6.12 未満 |
-| markdown | 3.5 以上 |
-| pygments | 2.17 以上 |
+| PySide6 | 6.12.1 以上 6.13 未満 |
+| markdown | 3.11 以上 |
+| pygments | 2.21 以上 |
 
 PlantUMLを使う場合は別途 Java と PlantUML が必要です。
 

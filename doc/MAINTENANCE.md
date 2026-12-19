@@ -112,6 +112,27 @@ pip install -r requirements.txt --upgrade
 pip install -r requirements.txt
 ```
 
+### Qt WebEngine 更新時の注意
+
+PySide6（Qt WebEngine）を上げたら、プレビューで次を確認する。
+
+- Mermaid / PlantUML のダイアグラム、コードのハイライト、PDF 出力、ビルド後のアプリの起動
+- **Mermaid が描画されること**：プレビューのシェルページは `vendor/mermaid.min.js` を
+  `file://` で読み込む。Qt WebEngine 6.140（PySide6 6.12）では、ページに
+  `LocalContentCanAccessRemoteUrls` を設定すると、既定値が True のはずの
+  `LocalContentCanAccessFileUrls` も明示しない限りスクリプトが黙って読み込まれず、
+  `mermaid is not defined` になった。`EditorTab._buildUI` で両方を設定している。
+- PySide6 6.12 から QtWebEngine / QtPdf は PySide6_WebEngine / PySide6_Pdf に分離された
+  （PySide6 本体の依存として自動で入る）。PyInstaller 6.22.3 ではそのままビルドできることを確認済み。
+- **既存の venv を `--upgrade` で上げた後は `python -c "import PySide6; print(PySide6.__version__)"` を確認する**。
+  PySide6 は複数のパッケージが同じ `PySide6/` フォルダにファイルを置くため、6.11 → 6.12 の更新で
+  `PySide6/__init__.py` などが消え、起動時に `AttributeError: module 'PySide6' has no attribute '__version__'`
+  になったことがある。その場合は `pip list` に出ている版を指定して関連パッケージを入れ直す（例は 6.12.1）:
+  ```bash
+  pip install --force-reinstall --no-deps "PySide6==6.12.1" "PySide6_Essentials==6.12.1" \
+      "PySide6_Addons==6.12.1" "PySide6_WebEngine==6.12.1.140" "PySide6_Pdf==6.12.1.140" "shiboken6==6.12.1"
+  ```
+
 ---
 
 ## 3. アプリの設定ファイル

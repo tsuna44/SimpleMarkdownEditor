@@ -1629,6 +1629,13 @@ class EditorTab(QWidget):
         self.preview.settings().setAttribute(
             QWebEngineSettings.WebAttribute.LocalContentCanAccessRemoteUrls, True
         )
+        # The shell page loads vendor/mermaid.min.js through a file:// URL.
+        # Qt WebEngine 6.140 (PySide6 6.12) silently refuses that script once
+        # the attribute above is set on the page, unless this one is set too —
+        # although its default is already True. Mermaid then never renders.
+        self.preview.settings().setAttribute(
+            QWebEngineSettings.WebAttribute.LocalContentCanAccessFileUrls, True
+        )
         self.preview.page().featurePermissionRequested.connect(self._grantPermission)
         # Connected once here; _onPageLoaded ignores loads other than the shell.
         self.preview.loadFinished.connect(self._onPageLoaded)

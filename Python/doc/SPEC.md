@@ -12,7 +12,7 @@ Python と PySide6 (Qt6) で実装されたデスクトップ向け Markdown エ
 | 項目 | 要件 |
 |---|---|
 | Python | 3.10 以上 |
-| 主要依存ライブラリ | PySide6 >=6.10, <6.12、markdown >= 3.5、pygments >= 2.17 |
+| 主要依存ライブラリ | PySide6 >=6.12.1, <6.13、markdown >= 3.11、pygments >= 2.21 |
 | Java | 17 以上（PlantUML 機能を使う場合のみ） |
 | ライセンス | MIT（依存ライブラリは LGPL/BSD） |
 

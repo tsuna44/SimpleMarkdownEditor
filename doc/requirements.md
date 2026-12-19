@@ -15,9 +15,9 @@ Python / PySide6 (Qt 6) で実装され、macOS および Windows で動作す�
 
 | 項目 | 要件 |
 |---|---|
-| OS | macOS 12 以降 / Windows 10 以降 |
+| OS | macOS 14 以降 / Windows 10 (1809) 以降（PySide6 6.12 の要件） |
 | Python | 3.10 以降 |
-| 依存ライブラリ | PySide6 ≥ 6.10 かつ < 6.12、markdown ≥ 3.5、pygments ≥ 2.17 |
+| 依存ライブラリ | PySide6 ≥ 6.12.1 かつ < 6.13、markdown ≥ 3.11、pygments ≥ 2.21 |
 | Java | PlantUML を使用する場合のみ必要（同梱 `vendor/plantuml.jar` の実行用） |
 | ネットワーク | 不要。Mermaid / elkjs は `vendor/` に同梱したものをインライン展開する（同梱ファイルが無い場合のみ CDN にフォールバック） |
 

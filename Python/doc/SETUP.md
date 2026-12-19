@@ -5,7 +5,7 @@
 | 項目 | 要件 |
 |---|---|
 | Python | 3.10 以上（推奨: 3.14） |
-| OS | macOS 13+、Windows 10/11、Ubuntu 22.04+ |
+| OS | macOS 14+、Windows 10 (1809+)/11、Ubuntu 22.04+（PySide6 6.12 の要件） |
 | Java | 17 以上（PlantUML 機能を使う場合のみ） |
 
 ---
@@ -49,9 +49,9 @@ pip install -r requirements.txt
 
 | パッケージ | バージョン | 用途 |
 |---|---|---|
-| PySide6 | >=6.10, <6.12 | GUI フレームワーク (Qt6) |
-| markdown | >=3.5 | Markdown → HTML 変換 |
-| pygments | >=2.17 | コードブロックのシンタックスハイライト |
+| PySide6 | >=6.12.1, <6.13 | GUI フレームワーク (Qt6)。6.12 から QtWebEngine / QtPdf は別パッケージ（PySide6_WebEngine / PySide6_Pdf）になったが、`pip install PySide6` で一緒に入る |
+| markdown | >=3.11 | Markdown → HTML 変換 |
+| pygments | >=2.21 | コードブロックのシンタックスハイライト |
 
 ---
 
@@ -151,14 +151,17 @@ build_windows.bat --clean
 
 ### `qt.qpa.plugin: Could not find the Qt platform plugin "cocoa"` (macOS)
 
-PySide6 のバージョンが 6.12.x 以降の場合に発生する可能性があります。
-
-```bash
-pip install "PySide6>=6.10,<6.12"
-```
+以前は PySide6 6.12 以降で発生する可能性があるとして 6.12 未満に制限していましたが、
+macOS 27 + PySide6 6.12.1 では発生しないことを確認しています（2026-12）。
 
 macOS 26+ では APFS が pip インストール済みの `.dylib` に `UF_HIDDEN` フラグを付与する問題があります。
 アプリ起動時に自動で `~/Library/Caches/SimpleMarkdownEditor/` へコピーして対処しています。
+
+### Mermaid のダイアグラムが表示されない（コードがそのまま表示される）
+
+`vendor/mermaid.min.js` が読み込まれていません。プレビューの WebEngine 設定で
+`LocalContentCanAccessFileUrls` を明示的に有効にしているか確認してください
+（[MAINTENANCE.md](../../doc/MAINTENANCE.md) の「Qt WebEngine 更新時の注意」参照）。
 
 ### `ModuleNotFoundError: No module named 'PySide6'`
 
