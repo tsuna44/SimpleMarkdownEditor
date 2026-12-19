@@ -465,7 +465,7 @@ from PySide6.QtWebEngineCore import (
 )
 from PySide6.QtCore import (
     Qt, QTimer, QUrl, QMarginsF, Signal, QSettings, QStandardPaths,
-    QFileSystemWatcher, QSize, QEvent, QObject,
+    QFileSystemWatcher, QSize, QEvent, QObject, QEventLoop,
 )
 from PySide6.QtGui import (
     QKeySequence, QTextCursor,
@@ -1378,6 +1378,62 @@ _EXTCHECK_INTERVAL_MS = 3000
 _EXTCHECK_SLOW_INTERVAL_MS = 30000
 _EXTCHECK_OFFLINE_MS = 5000
 
+# Before reading or writing a network file, ask its server for a stat() and
+# wait at most this long, so a dead server makes us show a dialog instead of
+# freezing the window inside open().
+_PROBE_TIMEOUT_MS = 2500
+_PROBE_POLL_MS = 50
+_probes: dict[str, threading.Event] = {}   # path → set when its stat() returns
+_probes_lock = threading.Lock()
+
+
+def _share_responds(path: str) -> bool:
+    """True unless *path* is on a network share whose server does not answer.
+
+    The stat() runs on a worker thread; meanwhile this waits in a local event
+    loop that keeps painting and timers going but holds back user input, so
+    the window neither freezes nor lets a second save start. A stat() that
+    errors quickly (file not there yet, access denied) still counts as an
+    answer: the real open() reports that error. At most one probe per path is
+    in flight, so retrying against a dead server does not pile up threads.
+    """
+    if not _is_remote_path(path):
+        return True
+    with _probes_lock:
+        done = _probes.get(path)
+        if done is None:
+            done = threading.Event()
+            _probes[path] = done
+
+            def work(ev=done):
+                try:
+                    os.stat(path)
+                except OSError:
+                    pass
+                finally:
+                    with _probes_lock:
+                        _probes.pop(path, None)
+                    ev.set()
+
+            threading.Thread(target=work, daemon=True).start()
+    if done.wait(_PROBE_POLL_MS / 1000):
+        return True
+    loop = QEventLoop()
+    deadline = QTimer(singleShot=True, interval=_PROBE_TIMEOUT_MS - _PROBE_POLL_MS)
+    deadline.timeout.connect(loop.quit)
+    poll = QTimer(interval=_PROBE_POLL_MS)
+    poll.timeout.connect(lambda: done.is_set() and loop.quit())
+    deadline.start()
+    poll.start()
+    QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+    try:
+        loop.exec(QEventLoop.ProcessEventsFlag.ExcludeUserInputEvents)
+    finally:
+        QApplication.restoreOverrideCursor()
+        poll.stop()
+        deadline.stop()
+    return done.is_set()
+
 _DEFAULT_MD = """\
 # Simple Markdown Editor
 
@@ -1497,6 +1553,7 @@ class EditorTab(QWidget):
     externalChanged = Signal(str)   # emitted with the path when disk content differs
     reloaded = Signal(str)          # emitted with the path after a successful reload
     offlineChanged = Signal(bool)   # a network file's server stopped / resumed answering
+    savedAs = Signal(str)           # saved under a new path chosen in the offline dialog
     _statDone = Signal(object)      # worker thread → GUI thread: (token, path, stamp)
 
     def __init__(self, dark=False, font_size=14, parent=None):
@@ -1782,6 +1839,9 @@ if (typeof mermaid !== 'undefined') {{
     # ── file operations
 
     def loadFile(self, path: str, encoding: str = None) -> bool:
+        while not _share_responds(path):
+            if not self._askUnreachable(path, "開け", allow_save_as=False):
+                return False
         try:
             if encoding is None:
                 with open(path, 'rb') as f:
@@ -1841,6 +1901,13 @@ if (typeof mermaid !== 'undefined') {{
                 f"詳細: {e}",
             )
             return False
+        while not _share_responds(self._file):
+            self._setOffline(True)
+            answer = self._askUnreachable(self._file, "保存でき", allow_save_as=True)
+            if answer == "save_as":
+                return self._saveAsLocal()
+            if not answer:
+                return False
         self._saving = True
         try:
             with open(self._file, 'wb') as f:
@@ -1878,6 +1945,53 @@ if (typeof mermaid !== 'undefined') {{
             return
         if self._file not in self._watcher.files():
             self._watcher.addPath(self._file)
+
+    def _askUnreachable(self, path: str, verb: str, allow_save_as: bool):
+        """Tell the user the share does not answer. Returns "retry" (truthy),
+        "save_as" (only when *allow_save_as*), or "" for cancel."""
+        box = QMessageBox(self)
+        box.setIcon(QMessageBox.Icon.Warning)
+        box.setWindowTitle("接続先が応答しません")
+        box.setText(f"接続先が応答しないため、「{Path(path).name}」を{verb}ません。")
+        box.setInformativeText(
+            "ネットワークや共有先のコンピューターの状態を確認してください。"
+            + ("\n編集内容は「別の場所に保存」でローカルに残せます。" if allow_save_as else ""))
+        retry = box.addButton("再試行", QMessageBox.ButtonRole.AcceptRole)
+        save_as = (box.addButton("別の場所に保存…", QMessageBox.ButtonRole.ActionRole)
+                   if allow_save_as else None)
+        cancel = box.addButton("キャンセル", QMessageBox.ButtonRole.RejectRole)
+        box.setDefaultButton(retry)
+        box.setEscapeButton(cancel)
+        box.exec()
+        clicked = box.clickedButton()
+        if clicked is retry:
+            return "retry"
+        if save_as is not None and clicked is save_as:
+            return "save_as"
+        return ""
+
+    def _saveAsLocal(self) -> bool:
+        """Save under a new path, the dialog starting in a local folder.
+
+        Starting next to the current file would make the file dialog itself
+        hang on the share that does not answer.
+        """
+        docs = QStandardPaths.writableLocation(
+            QStandardPaths.StandardLocation.DocumentsLocation)
+        default = str(Path(docs) / Path(self._file).name)
+        path, _ = QFileDialog.getSaveFileName(
+            self, "別の場所に保存", default,
+            "Markdown Files (*.md *.markdown);;Text Files (*.txt);;All Files (*)",
+        )
+        if not path:
+            return False
+        old = self._file
+        self._file = path
+        if not self.saveFile():
+            self._file = old
+            return False
+        self.savedAs.emit(path)
+        return True
 
     def _recordDiskStamp(self):
         """Note the stamp of what we just read or wrote, and arm the watcher.
@@ -1973,6 +2087,10 @@ if (typeof mermaid !== 'undefined') {{
         if not self._file:
             return False
         enc = encoding or self._encoding
+        while not _share_responds(self._file):
+            self._setOffline(True)
+            if not self._askUnreachable(self._file, "再読み込みでき", allow_save_as=False):
+                return False
         try:
             content, newline = _read_text_file(self._file, enc)
         except OSError as e:
@@ -2616,6 +2734,7 @@ class MarkdownEditor(QMainWindow):
         tab.reloaded.connect(self._onTabReloaded)
         tab.offlineChanged.connect(
             lambda offline, t=tab: self._onTabOfflineChanged(t, offline))
+        tab.savedAs.connect(self._onTabSavedAs)
         tab.editor.cursorPositionChanged.connect(self._updateStatus)
         tab.editor.textChanged.connect(self._updateStatus)
         tab.editor.textChanged.connect(lambda t=tab: self._onTabTextChanged(t))
@@ -2809,6 +2928,11 @@ class MarkdownEditor(QMainWindow):
         if self._extcheck_timer.interval() != interval:
             self._extcheck_timer.setInterval(interval)
 
+    def _onTabSavedAs(self, path: str):
+        self._setLastDir(str(Path(path).parent))
+        self._addRecentFile(path)
+        self.statusBar().showMessage(f"別の場所に保存しました: {path}", 8000)
+
     def _onTabOfflineChanged(self, tab, offline: bool):
         if tab is self._curTab():
             self._updateExtcheckInterval()
@@ -2951,17 +3075,22 @@ class MarkdownEditor(QMainWindow):
             QMessageBox.StandardButton.Cancel,
         )
         if r == QMessageBox.StandardButton.Save:
+            # Close only once the text is safely on disk: a failed save (e.g.
+            # the share stopped answering) or a cancelled dialog keeps the tab
+            # open, where it used to be closed and the edits lost.
             if tab._file:
-                tab.saveFile()
-            else:
-                path, _ = QFileDialog.getSaveFileName(
-                    self, "名前を付けて保存", "untitled.md",
-                    "Markdown Files (*.md *.markdown);;All Files (*)",
-                )
-                if path:
-                    tab._file = path
-                    tab.saveFile()
-            return True
+                return tab.saveFile()
+            path, _ = QFileDialog.getSaveFileName(
+                self, "名前を付けて保存", "untitled.md",
+                "Markdown Files (*.md *.markdown);;All Files (*)",
+            )
+            if not path:
+                return False
+            tab._file = path
+            if tab.saveFile():
+                return True
+            tab._file = None
+            return False
         return r == QMessageBox.StandardButton.Discard
 
     # ── Status bar
